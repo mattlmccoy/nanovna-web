@@ -11,7 +11,7 @@ interface SerialWriter {
   releaseLock(): void;
 }
 
-interface SerialPortLike {
+export interface SerialPortLike {
   readable: { getReader(): SerialReader } | null;
   writable: { getWriter(): SerialWriter } | null;
   open(options: { baudRate: number; bufferSize?: number }): Promise<void>;
@@ -120,6 +120,20 @@ export function assembleCurrentSweep(frequencyLines: string[], s11Lines: string[
   return frequencies.map((frequency, index) => ({ frequency, s11: s11[index], s21: s21[index] }));
 }
 
+// Two separate firmware measurements are never bit-identical at most points, so a repeat of the previous buffer
+// means the device returned memory it did not re-measure.
+export function replaysPreviousMeasurement(previous: SweepPoint[], current: SweepPoint[]): boolean {
+  const compared = Math.min(previous.length, current.length) - 1;
+  if (compared < 2) return false;
+  let identical = 0;
+  for (let index = 1; index <= compared; index += 1) {
+    const a = previous[index];
+    const b = current[index];
+    if (a.s11.re === b.s11.re && a.s11.im === b.s11.im && a.s21.re === b.s21.re && a.s21.im === b.s21.im) identical += 1;
+  }
+  return identical * 2 > compared;
+}
+
 function mean(values: Complex[]): Complex {
   return { re: values.reduce((sum, value) => sum + value.re, 0) / values.length, im: values.reduce((sum, value) => sum + value.im, 0) / values.length };
 }
@@ -144,6 +158,7 @@ export class NanoVNAConnection {
   private reader: SerialReader | null = null;
   private writer: SerialWriter | null = null;
   private decoder = new TextDecoder();
+  private received = '';
   private encoder = new TextEncoder();
   private operationQueue: Promise<void> = Promise.resolve();
   private closing = false;
@@ -159,12 +174,13 @@ export class NanoVNAConnection {
     return Boolean((navigator as SerialNavigator).serial);
   }
 
-  async connect(): Promise<string> {
+  async connect(port?: SerialPortLike): Promise<string> {
     this.closing = false;
+    this.received = '';
     const serial = (navigator as SerialNavigator).serial;
-    if (!serial) throw new Error('Web Serial is unavailable. Use desktop Chrome or Edge.');
+    if (!port && !serial) throw new Error('Web Serial is unavailable. Use desktop Chrome or Edge.');
     try {
-      this.port = await serial.requestPort();
+      this.port = port ?? await serial!.requestPort();
       await this.port.open({ baudRate: 115200, bufferSize: 65536 });
       if (!this.port.readable || !this.port.writable) throw new Error('The selected serial port is not readable and writable.');
       this.reader = this.port.readable.getReader();
@@ -173,6 +189,7 @@ export class NanoVNAConnection {
       await this.readUntilPrompt(3000);
       const versionLines = await this.command('version');
       this.version = versionLines[0] || 'Unknown firmware';
+      if (!/\d+\.\d+\.\d+/.test(this.version)) throw new Error(`Could not identify the NanoVNA firmware from its version reply (“${this.version}”). Reconnect the device; no sweep was run.`);
       this.commands = parseShellCommands(await this.command('help'));
       this.supportsScan = this.commands.has('scan') && atLeastVersion(this.version, [0, 2, 0]);
       this.supportsScanMask = this.commands.has('scan') && atLeastVersion(this.version, [0, 7, 1]);
@@ -212,12 +229,18 @@ export class NanoVNAConnection {
       const result: SweepPoint[] = [];
       const ranges = segmentRanges(start, stop, points, segments, logarithmic);
       let completedSegments = 0;
+      let previousMeasurement: SweepPoint[] | null = null;
       for (let segment = 0; segment < ranges.length; segment += 1) {
         if (isCancelled?.()) break;
         const measurements: SweepPoint[][] = [];
         for (let repeat = 0; repeat < averages; repeat += 1) {
           if (isCancelled?.()) break;
-          measurements.push(await this.readSegment(ranges[segment].start, ranges[segment].stop, points));
+          const measurement = await this.readSegment(ranges[segment].start, ranges[segment].stop, points);
+          if (previousMeasurement && replaysPreviousMeasurement(previousMeasurement, measurement)) {
+            throw new Error(`Segment ${segment + 1} returned the previous measurement unchanged (stale device buffer). Treat every segment from this sweep as invalid; reconnect the NanoVNA and sweep again.`);
+          }
+          previousMeasurement = measurement;
+          measurements.push(measurement);
         }
         if (measurements.length !== averages) break;
         const averaged = averageSweepSets(measurements, truncateCount);
@@ -359,7 +382,9 @@ export class NanoVNAConnection {
       }));
     }
 
-    await this.command(`${this.supportsScan ? 'scan' : 'sweep'} ${start} ${stop} ${points}`, 15000);
+    if (!this.supportsScan) throw new Error('This firmware does not advertise a usable scan command, so the app cannot request a fresh measurement. Use device-buffer following instead.');
+
+    await this.command(`scan ${start} ${stop} ${points}`, 15000);
     const frequencies = (await this.command('frequencies', 15000)).map(Number).filter(Number.isFinite);
     const s11 = (await this.command('data 0', 15000)).map(parseComplex).filter((value): value is Complex => value !== null);
     const s21 = (await this.command('data 1', 15000)).map(parseComplex).filter((value): value is Complex => value !== null);
@@ -367,11 +392,17 @@ export class NanoVNAConnection {
     return frequencies.map((frequency, index) => ({ frequency, s11: s11[index], s21: s21[index] }));
   }
 
+  // The shell echoes each command line before its output. A prompt-delimited response that does not start with
+  // this command's echo is stale (the USB-connect banner prompt, or output left over from an interrupted session)
+  // and is skipped, so a stray prompt can never shift every later response onto the wrong command.
   private async command(command: string, timeout = 8000): Promise<string[]> {
     if (!this.writer || !this.reader) throw new Error('NanoVNA is not connected.');
     await this.write(`${command}\r`);
-    const lines = await this.readUntilPrompt(timeout);
-    return lines.filter((line) => line !== command && !line.startsWith('ch>'));
+    const deadline = Date.now() + timeout;
+    for (;;) {
+      const lines = await this.readUntilPrompt(Math.max(1, deadline - Date.now()));
+      if (lines[0] === command) return lines.slice(1).filter((line) => !line.startsWith('ch>'));
+    }
   }
 
   private async write(value: string): Promise<void> {
@@ -382,7 +413,8 @@ export class NanoVNAConnection {
   private async readUntilPrompt(timeout: number): Promise<string[]> {
     if (!this.reader) throw new Error('Serial reader is unavailable.');
     const deadline = Date.now() + timeout;
-    let text = '';
+    let text = this.received;
+    this.received = '';
     while (!text.includes('ch>')) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) throw new Error('NanoVNA did not respond before the command timed out.');
@@ -405,6 +437,8 @@ export class NanoVNAConnection {
       if (result.done) throw new Error('The serial connection closed unexpectedly.');
       if (result.value) text += this.decoder.decode(result.value, { stream: true });
     }
-    return text.replace(/ch>[\s\S]*$/, '').split(/\r?\n|\r/).map((line) => line.trim()).filter(Boolean);
+    const promptIndex = text.indexOf('ch>');
+    this.received = text.slice(promptIndex + 3);
+    return text.slice(0, promptIndex).split(/\r?\n|\r/).map((line) => line.trim()).filter(Boolean);
   }
 }
